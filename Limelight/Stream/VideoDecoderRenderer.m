@@ -9,6 +9,10 @@
 #import "VideoDecoderRenderer.h"
 #import "StreamView.h"
 
+@import Metal;
+@import CoreVideo;
+#import <VideoToolbox/VideoToolbox.h>
+
 #include <libavcodec/avcodec.h>
 #include <libavcodec/cbs.h>
 #include <libavcodec/cbs_av1.h>
@@ -18,6 +22,95 @@
 // Private libavformat API for writing the AV1 Codec Configuration Box
 extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
                               int write_seq_header);
+
+// Forward declaration needed by the C VTDecompressionSession callback below
+@class VideoDecoderRenderer;
+@interface VideoDecoderRenderer (MetalPrivate)
+- (void)renderPixelBuffer:(CVImageBufferRef)pixelBuffer;
+@end
+
+// ---------------------------------------------------------------------------
+// Metal shader source for SDR → HDR inverse tone-mapping
+// The shader linearises the incoming BT.709 NV12 frame and expands the
+// dynamic range by a configurable "headroom" factor.
+// ---------------------------------------------------------------------------
+static const char* const kSDRtoHDRShaderSource =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "\n"
+    "struct VertexOut {\n"
+    "    float4 position [[position]];\n"
+    "    float2 texCoord;\n"
+    "};\n"
+    "\n"
+    "vertex VertexOut vertex_sdr_hdr(uint vid [[vertex_id]]) {\n"
+    "    const float2 pos[4] = {{-1,-1},{1,-1},{-1,1},{1,1}};\n"
+    "    const float2 uv[4]  = {{0,1},{1,1},{0,0},{1,0}};\n"
+    "    VertexOut o;\n"
+    "    o.position = float4(pos[vid], 0.0f, 1.0f);\n"
+    "    o.texCoord = uv[vid];\n"
+    "    return o;\n"
+    "}\n"
+    "\n"
+    "static float3 bt709ToLinear(float3 v) {\n"
+    "    // Inverse BT.709 transfer function (OETF inverse)\n"
+    "    return select(v / 4.5f,\n"
+    "                  pow((v + 0.099f) / 1.099f, 1.0f / 0.45f),\n"
+    "                  v >= 0.081f);\n"
+    "}\n"
+    "\n"
+    "fragment half4 fragment_sdr_to_hdr(\n"
+    "        VertexOut in         [[stage_in]],\n"
+    "        texture2d<float> yTex    [[texture(0)]],\n"
+    "        texture2d<float> cbcrTex [[texture(1)]],\n"
+    "        constant float&  headroom [[buffer(0)]]) {\n"
+    "\n"
+    "    constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
+    "\n"
+    "    // Sample biplanar NV12\n"
+    "    float  y    = yTex.sample(s, in.texCoord).r;\n"
+    "    float2 cbcr = cbcrTex.sample(s, in.texCoord).rg;\n"
+    "\n"
+    "    // Limited-range BT.709 YCbCr -> normalised values\n"
+    "    y        = (y    * 255.0f - 16.0f)  / 219.0f;\n"
+    "    float cb = (cbcr.x * 255.0f - 128.0f) / 224.0f;\n"
+    "    float cr = (cbcr.y * 255.0f - 128.0f) / 224.0f;\n"
+    "\n"
+    "    // BT.709 YCbCr -> RGB\n"
+    "    float r = saturate(y + 1.5748f * cr);\n"
+    "    float g = saturate(y - 0.1873f * cb - 0.4681f * cr);\n"
+    "    float b = saturate(y + 1.8556f * cb);\n"
+    "\n"
+    "    // Linearise (remove BT.709 gamma)\n"
+    "    float3 lin = bt709ToLinear(float3(r, g, b));\n"
+    "\n"
+    "    // Expand: SDR reference white (1.0) -> headroom\n"
+    "    // headroom = targetPeakNits / 100.0  (SDR reference white = 100 nits)\n"
+    "    float3 hdr = lin * headroom;\n"
+    "\n"
+    "    // Output in linear extended-sRGB where 1.0 == SDR reference white\n"
+    "    // Values > 1.0 utilise the display's EDR (XDR) headroom.\n"
+    "    return half4(half3(hdr), 1.0h);\n"
+    "}\n";
+
+// ---------------------------------------------------------------------------
+// VTDecompressionSession output callback (C trampoline)
+// ---------------------------------------------------------------------------
+static void VTDecompressionCallback(
+        void*               refCon,
+        void*               sourceFrameRefCon,
+        OSStatus            status,
+        VTDecodeInfoFlags   infoFlags,
+        CVImageBufferRef    imageBuffer,
+        CMTime              presentationTimeStamp,
+        CMTime              presentationDuration)
+{
+    if (status != noErr || imageBuffer == NULL) {
+        return;
+    }
+    VideoDecoderRenderer* renderer = (__bridge VideoDecoderRenderer*)refCon;
+    [renderer renderPixelBuffer:imageBuffer];
+}
 
 @implementation VideoDecoderRenderer {
     StreamView* _view;
@@ -35,6 +128,23 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     
     CADisplayLink* _displayLink;
     BOOL framePacing;
+
+    // SDR-to-HDR brightness boost (Metal renderer path)
+    float _peakNits;           // 0 = disabled; 200 / 400 / 1000 = enabled
+    float _headroom;           // _peakNits / 100.0
+    BOOL  _hdrModeActive;      // YES when the server sends real HDR content
+
+    id<MTLDevice>                   _metalDevice;
+    id<MTLCommandQueue>             _metalCommandQueue;
+    id<MTLRenderPipelineState>      _metalPipelineState;
+    CAMetalLayer*                   _metalLayer;
+    CVMetalTextureCacheRef          _metalTextureCache;
+    VTDecompressionSessionRef       _decompressionSession;
+    BOOL                            _firstMetalFrameRendered;
+
+    // Background decode loop (Metal path only)
+    dispatch_queue_t                _metalDecodeQueue;
+    volatile BOOL                   _metalDecoding;
 }
 
 - (void)reinitializeDisplayLayer
@@ -77,7 +187,7 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     }
 }
 
-- (id)initWithView:(StreamView*)view callbacks:(id<ConnectionCallbacks>)callbacks streamAspectRatio:(float)aspectRatio useFramePacing:(BOOL)useFramePacing
+- (id)initWithView:(StreamView*)view callbacks:(id<ConnectionCallbacks>)callbacks streamAspectRatio:(float)aspectRatio useFramePacing:(BOOL)useFramePacing peakNits:(float)peakNits
 {
     self = [super init];
     
@@ -85,10 +195,17 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     _callbacks = callbacks;
     _streamAspectRatio = aspectRatio;
     framePacing = useFramePacing;
+    _peakNits = peakNits;
+    _headroom = (peakNits > 0.0f) ? (peakNits / 100.0f) : 1.0f;
+    _hdrModeActive = NO;
     
     parameterSetBuffers = [[NSMutableArray alloc] init];
     
     [self reinitializeDisplayLayer];
+    
+    if (_peakNits > 0.0f) {
+        [self setupMetalRenderer];
+    }
     
     return self;
 }
@@ -97,6 +214,224 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
 {
     self->videoFormat = videoFormat;
     self->frameRate = frameRate;
+}
+
+// ---------------------------------------------------------------------------
+// Metal renderer methods (SDR → HDR inverse tone-mapping path)
+// ---------------------------------------------------------------------------
+
+- (BOOL)isUsingMetalRenderer {
+    return (_peakNits > 0.0f && !_hdrModeActive && _metalPipelineState != nil);
+}
+
+- (void)setupMetalRenderer {
+    _metalDevice = MTLCreateSystemDefaultDevice();
+    if (_metalDevice == nil) {
+        Log(LOG_E, @"[SDR→HDR] Metal not available on this device");
+        _peakNits = 0.0f;
+        return;
+    }
+
+    _metalCommandQueue = [_metalDevice newCommandQueue];
+
+    // Compile the shader source at runtime (avoids needing a .metal build phase)
+    NSError* error = nil;
+    NSString* source = [NSString stringWithUTF8String:kSDRtoHDRShaderSource];
+    MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+    id<MTLLibrary> library = [_metalDevice newLibraryWithSource:source options:opts error:&error];
+    if (library == nil) {
+        Log(LOG_E, @"[SDR→HDR] Metal shader compile failed: %@", error);
+        _peakNits = 0.0f;
+        return;
+    }
+
+    id<MTLFunction> vertFn = [library newFunctionWithName:@"vertex_sdr_hdr"];
+    id<MTLFunction> fragFn = [library newFunctionWithName:@"fragment_sdr_to_hdr"];
+
+    MTLRenderPipelineDescriptor* pipeDesc = [[MTLRenderPipelineDescriptor alloc] init];
+    pipeDesc.vertexFunction   = vertFn;
+    pipeDesc.fragmentFunction = fragFn;
+    pipeDesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+
+    _metalPipelineState = [_metalDevice newRenderPipelineStateWithDescriptor:pipeDesc error:&error];
+    if (_metalPipelineState == nil) {
+        Log(LOG_E, @"[SDR→HDR] Failed to create pipeline state: %@", error);
+        _peakNits = 0.0f;
+        return;
+    }
+
+    // CVMetalTextureCache bridges CVPixelBuffer planes → MTLTexture
+    CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, _metalDevice, nil, &_metalTextureCache);
+
+    // Create the CAMetalLayer (EDR-capable, linear extended sRGB)
+    _metalLayer = [CAMetalLayer layer];
+    _metalLayer.device      = _metalDevice;
+    _metalLayer.pixelFormat = MTLPixelFormatRGBA16Float;
+    _metalLayer.framebufferOnly    = YES;
+    _metalLayer.maximumDrawableCount = 2;
+    _metalLayer.backgroundColor = [UIColor blackColor].CGColor;
+
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB);
+    _metalLayer.colorspace = cs;
+    CGColorSpaceRelease(cs);
+
+    if (@available(iOS 16.0, tvOS 16.0, *)) {
+        _metalLayer.wantsExtendedDynamicRangeContent = YES;
+    }
+    _firstMetalFrameRendered = NO;
+
+    // Size to match the existing display-layer logic
+    CGSize videoSize;
+    if (_view.bounds.size.width > _view.bounds.size.height * _streamAspectRatio) {
+        videoSize = CGSizeMake(_view.bounds.size.height * _streamAspectRatio, _view.bounds.size.height);
+    } else {
+        videoSize = CGSizeMake(_view.bounds.size.width, _view.bounds.size.width / _streamAspectRatio);
+    }
+    _metalLayer.position = CGPointMake(CGRectGetMidX(_view.bounds), CGRectGetMidY(_view.bounds));
+    _metalLayer.bounds   = CGRectMake(0, 0, videoSize.width, videoSize.height);
+
+    CGFloat scale = [UIScreen mainScreen].scale;
+    _metalLayer.drawableSize = CGSizeMake(videoSize.width * scale, videoSize.height * scale);
+
+    // Show the layer immediately so nextDrawable never returns nil on a hidden layer.
+    // displayLayer is already hidden (set in reinitializeDisplayLayer).
+    _metalLayer.hidden = NO;
+    [_view.layer addSublayer:_metalLayer];
+
+    Log(LOG_I, @"[SDR→HDR] Metal renderer ready (headroom %.1fx = %.0f nits)", _headroom, _peakNits);
+}
+
+- (void)teardownMetalRenderer {
+    // Signal the background decode loop to stop consuming new frames.
+    _metalDecoding = NO;
+    _metalDecodeQueue = nil;
+
+    if (_decompressionSession != NULL) {
+        // Wait for any in-flight async VT decode callbacks to complete before
+        // we invalidate the session and release Metal objects they reference.
+        VTDecompressionSessionWaitForAsynchronousFrames(_decompressionSession);
+        VTDecompressionSessionInvalidate(_decompressionSession);
+        CFRelease(_decompressionSession);
+        _decompressionSession = NULL;
+    }
+    if (_metalTextureCache != NULL) {
+        CFRelease(_metalTextureCache);
+        _metalTextureCache = NULL;
+    }
+    [_metalLayer removeFromSuperlayer];
+    _metalLayer          = nil;
+    _metalPipelineState  = nil;
+    _metalCommandQueue   = nil;
+    _metalDevice         = nil;
+}
+
+- (void)recreateDecompressionSession {
+    if (_decompressionSession != NULL) {
+        VTDecompressionSessionInvalidate(_decompressionSession);
+        CFRelease(_decompressionSession);
+        _decompressionSession = NULL;
+    }
+
+    if (formatDesc == nil) return;
+
+    NSDictionary* outputAttrs = @{
+        (__bridge NSString*)kCVPixelBufferPixelFormatTypeKey:
+            @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+        (__bridge NSString*)kCVPixelBufferMetalCompatibilityKey: @YES,
+    };
+
+    // Real-time properties: minimise buffering and enforce hardware decode.
+    // kVTDecompressionPropertyKey_RealTime stops VT from buffering frames for
+    // B-frame reordering / power-efficiency — critical for low-latency streaming.
+    NSDictionary* sessionProps = @{
+        (__bridge NSString*)kVTDecompressionPropertyKey_RealTime: @YES,
+        (__bridge NSString*)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: @YES,
+        (__bridge NSString*)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: @YES,
+    };
+
+    VTDecompressionOutputCallbackRecord cb = { VTDecompressionCallback, (__bridge void*)self };
+
+    OSStatus status = VTDecompressionSessionCreate(
+        kCFAllocatorDefault,
+        formatDesc,
+        (__bridge CFDictionaryRef)sessionProps,
+        (__bridge CFDictionaryRef)outputAttrs,
+        &cb,
+        &_decompressionSession);
+
+    if (status != noErr) {
+        Log(LOG_E, @"[SDR→HDR] VTDecompressionSessionCreate failed: %d", (int)status);
+        _decompressionSession = NULL;
+    }
+}
+
+- (void)renderPixelBuffer:(CVPixelBufferRef)pixelBuffer {
+    if (_metalLayer == nil || _metalPipelineState == nil || _metalCommandQueue == nil) return;
+    if (_metalTextureCache == NULL) return;
+
+    // Signal first-frame visibility (replaces the IDR-based call in submitDecodeBuffer,
+    // which is no longer safe to use after switching to async VT decode).
+    if (!_firstMetalFrameRendered) {
+        _firstMetalFrameRendered = YES;
+        id<ConnectionCallbacks> cb = _callbacks;
+        dispatch_async(dispatch_get_main_queue(), ^{ [cb videoContentShown]; });
+    }
+
+    // With allowsNextDrawableTimeout=NO and maximumDrawableCount=1 the layer returns
+    // nil immediately rather than blocking if the previous frame is still on-screen.
+    // Drop the frame in that case — the display link will deliver the next one shortly.
+    id<CAMetalDrawable> drawable = [_metalLayer nextDrawable];
+    if (drawable == nil) return;
+
+    size_t width  = CVPixelBufferGetWidth(pixelBuffer);
+    size_t height = CVPixelBufferGetHeight(pixelBuffer);
+
+    // Create Metal textures wrapping the CVPixelBuffer planes (zero-copy)
+    CVMetalTextureRef yRef    = NULL;
+    CVMetalTextureRef cbcrRef = NULL;
+
+    CVReturn yRet = CVMetalTextureCacheCreateTextureFromImage(
+        kCFAllocatorDefault, _metalTextureCache, pixelBuffer, nil,
+        MTLPixelFormatR8Unorm, width, height, 0, &yRef);
+
+    CVReturn cbcrRet = CVMetalTextureCacheCreateTextureFromImage(
+        kCFAllocatorDefault, _metalTextureCache, pixelBuffer, nil,
+        MTLPixelFormatRG8Unorm, width / 2, height / 2, 1, &cbcrRef);
+
+    if (yRet != kCVReturnSuccess || cbcrRet != kCVReturnSuccess || yRef == NULL || cbcrRef == NULL) {
+        if (yRef)    CFRelease(yRef);
+        if (cbcrRef) CFRelease(cbcrRef);
+        return;
+    }
+
+    id<MTLTexture> yTex    = CVMetalTextureGetTexture(yRef);
+    id<MTLTexture> cbcrTex = CVMetalTextureGetTexture(cbcrRef);
+
+    MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture     = drawable.texture;
+    pass.colorAttachments[0].loadAction  = MTLLoadActionClear;
+    pass.colorAttachments[0].clearColor  = MTLClearColorMake(0, 0, 0, 1);
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+    id<MTLCommandBuffer>        cmdBuf  = [_metalCommandQueue commandBuffer];
+    id<MTLRenderCommandEncoder> encoder = [cmdBuf renderCommandEncoderWithDescriptor:pass];
+
+    [encoder setRenderPipelineState:_metalPipelineState];
+    [encoder setFragmentTexture:yTex    atIndex:0];
+    [encoder setFragmentTexture:cbcrTex atIndex:1];
+    float h = _headroom;
+    [encoder setFragmentBytes:&h length:sizeof(h) atIndex:0];
+
+    // Full-screen quad (triangle strip, 4 vertices generated in vertex shader)
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    [encoder endEncoding];
+
+    [cmdBuf presentDrawable:drawable];
+    [cmdBuf commit];
+
+    CFRelease(yRef);
+    CFRelease(cbcrRef);
+    CVMetalTextureCacheFlush(_metalTextureCache, 0);
 }
 
 - (void)start
@@ -109,6 +444,25 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
         _displayLink.preferredFramesPerSecond = self->frameRate;
     }
     [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSDefaultRunLoopMode];
+
+    if ([self isUsingMetalRenderer]) {
+        // For the Metal path, use a dedicated blocking thread instead of polling
+        // from the display link. LiWaitForNextVideoFrame() blocks until a frame
+        // arrives, so frames are processed immediately on receipt rather than
+        // waiting for the next vsync tick (saving up to one full frame period).
+        _metalDecoding = YES;
+        _metalDecodeQueue = dispatch_queue_create("com.moonlight.metalDecode",
+                                                  dispatch_queue_attr_make_with_qos_class(
+                                                      DISPATCH_QUEUE_SERIAL,
+                                                      QOS_CLASS_USER_INTERACTIVE, 0));
+        dispatch_async(_metalDecodeQueue, ^{
+            VIDEO_FRAME_HANDLE handle;
+            PDECODE_UNIT du;
+            while (self->_metalDecoding && LiWaitForNextVideoFrame(&handle, &du)) {
+                LiCompleteVideoFrame(handle, DrSubmitDecodeUnit(du));
+            }
+        });
+    }
 }
 
 // TODO: Refactor this
@@ -116,6 +470,9 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
 
 - (void)displayLinkCallback:(CADisplayLink *)sender
 {
+    // Metal path has its own background blocking-poll thread; nothing to do here.
+    if ([self isUsingMetalRenderer]) return;
+
     VIDEO_FRAME_HANDLE handle;
     PDECODE_UNIT du;
     
@@ -143,6 +500,9 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
 - (void)stop
 {
     [_displayLink invalidate];
+    if (_peakNits > 0.0f) {
+        [self teardownMetalRenderer];
+    }
 }
 
 #define NALU_START_PREFIX_SIZE 3
@@ -507,6 +867,12 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
             // Unsupported codec!
             abort();
         }
+
+        // When the Metal SDR→HDR renderer is active, (re-)create the
+        // VTDecompressionSession whenever the format description changes.
+        if ([self isUsingMetalRenderer]) {
+            [self recreateDecompressionSession];
+        }
     }
     
     if (formatDesc == NULL) {
@@ -516,7 +882,9 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     }
     
     // Check for previous decoder errors before doing anything
-    if (displayLayer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+    // (Only relevant when using the AVSampleBufferDisplayLayer path.)
+    if (![self isUsingMetalRenderer] &&
+        displayLayer.status == AVQueuedSampleBufferRenderingStatusFailed) {
         Log(LOG_E, @"Display layer rendering failed: %@", displayLayer.error);
         
         // Recreate the display layer. We are already on the main thread,
@@ -594,15 +962,32 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         return DR_NEED_IDR;
     }
 
-    // Enqueue the next frame
-    [self->displayLayer enqueueSampleBuffer:sampleBuffer];
-    
-    if (du->frameType == FRAME_TYPE_IDR) {
-        // Ensure the layer is visible now
-        self->displayLayer.hidden = NO;
-        
-        // Tell our parent VC to hide the progress indicator
-        [self->_callbacks videoContentShown];
+    if ([self isUsingMetalRenderer] && self->_decompressionSession != NULL) {
+        // Metal path: async VT decode — callback fires on VT's thread, never blocking the display link.
+        VTDecodeFrameFlags decodeFlags = kVTDecodeFrame_EnableAsynchronousDecompression |
+                                         kVTDecodeFrame_1xRealTimePlayback;
+        VTDecodeInfoFlags  infoFlags   = 0;
+        OSStatus vtStatus = VTDecompressionSessionDecodeFrame(
+            self->_decompressionSession, sampleBuffer,
+            decodeFlags, NULL, &infoFlags);
+
+        if (vtStatus != noErr) {
+            // Session-level error (session invalidated, etc.)
+            Log(LOG_E, @"[SDR→HDR] VTDecompressionSessionDecodeFrame failed: %d — requesting IDR", (int)vtStatus);
+            CFRelease(dataBlockBuffer);
+            CFRelease(frameBlockBuffer);
+            CFRelease(sampleBuffer);
+            return DR_NEED_IDR;
+        }
+        // Frame-level decode results (success or per-frame errors) are handled in the VT callback.
+    } else {
+        // Standard AVSampleBufferDisplayLayer path
+        [self->displayLayer enqueueSampleBuffer:sampleBuffer];
+
+        if (du->frameType == FRAME_TYPE_IDR) {
+            self->displayLayer.hidden = NO;
+            [self->_callbacks videoContentShown];
+        }
     }
     
     // Dereference the buffers
@@ -614,6 +999,18 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
 }
 
 - (void)setHdrMode:(BOOL)enabled {
+    // When the Metal SDR→HDR renderer is enabled, switch between the Metal layer
+    // (SDR content) and the AVSampleBufferDisplayLayer (real HDR content).
+    if (_peakNits > 0.0f && _metalLayer != nil) {
+        _hdrModeActive = enabled;
+        // Real HDR: use the standard displayLayer; SDR: use the Metal layer.
+        displayLayer.hidden = !enabled;
+        _metalLayer.hidden  = enabled;
+        Log(LOG_I, @"[SDR→HDR] HDR mode %@; switching to %@ renderer",
+            enabled ? @"ON" : @"OFF",
+            enabled ? @"displayLayer" : @"Metal");
+    }
+
     SS_HDR_METADATA hdrMetadata;
     
     BOOL hasMetadata = enabled && LiGetHdrMetadata(&hdrMetadata);

@@ -30,6 +30,7 @@
 @property int supportedVideoFormats;
 @property BOOL multiController;
 @property BOOL useFramePacing;
+@property float sdrPeakNits;  // 0 = off; 200/400/1000 = SDR→HDR boost
 @property NSData* serverCert;
 
 @end

@@ -34,6 +34,7 @@
 @property (nonatomic) BOOL btMouseSupport;
 @property (nonatomic) BOOL absoluteTouchMode;
 @property (nonatomic) BOOL statsOverlay;
+@property (nonatomic) NSInteger sdrBrightnessBoost; // 0=off, 200=200nits, 400=400nits, 1000=1000nits
 
 - (id) initFromSettings:(Settings*)settings;
 

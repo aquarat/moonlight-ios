@@ -45,6 +45,7 @@
     self.swapABXYButtons = [[NSUserDefaults standardUserDefaults] boolForKey:@"swapABXYButtons"];
     self.btMouseSupport = [[NSUserDefaults standardUserDefaults] boolForKey:@"btMouseSupport"];
     self.statsOverlay = [[NSUserDefaults standardUserDefaults] boolForKey:@"statsOverlay"];
+    self.sdrBrightnessBoost = [[NSUserDefaults standardUserDefaults] integerForKey:@"sdrBrightnessBoost"];
     
     NSInteger _screenSize = [[NSUserDefaults standardUserDefaults] integerForKey:@"streamResolution"];
     switch (_screenSize) {
@@ -85,6 +86,7 @@
     self.btMouseSupport = settings.btMouseSupport;
     self.absoluteTouchMode = settings.absoluteTouchMode;
     self.statsOverlay = settings.statsOverlay;
+    self.sdrBrightnessBoost = [[NSUserDefaults standardUserDefaults] integerForKey:@"sdrBrightnessBoost"];
 #endif
     self.uniqueId = settings.uniqueId;
     

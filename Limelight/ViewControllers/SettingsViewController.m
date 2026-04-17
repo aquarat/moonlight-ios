@@ -16,6 +16,7 @@
 @implementation SettingsViewController {
     NSInteger _bitrate;
     NSInteger _lastSelectedResolutionIndex;
+    UISegmentedControl* _sdrBoostSelector;
 }
 
 @dynamic overrideUserInterfaceStyle;
@@ -263,6 +264,52 @@ BOOL isCustomResolution(CGSize res) {
     [self.bitrateSlider addTarget:self action:@selector(bitrateSliderMoved) forControlEvents:UIControlEventValueChanged];
     [self updateBitrateText];
     [self updateResolutionDisplayViewText];
+
+    // -----------------------------------------------------------------------
+    // SDR Brightness Boost control (programmatic, added below the last storyboard control)
+    // -----------------------------------------------------------------------
+    {
+        // Anchor below statsOverlaySelector (y=943, h=28 in the storyboard design)
+        CGFloat refY = self.statsOverlaySelector.frame.origin.y
+                       + self.statsOverlaySelector.frame.size.height;
+        CGFloat labelX = self.statsOverlaySelector.frame.origin.x + 6;
+        CGFloat ctrlX  = self.statsOverlaySelector.frame.origin.x;
+        CGFloat ctrlW  = self.statsOverlaySelector.frame.size.width;
+
+        UILabel* boostLabel = [[UILabel alloc] initWithFrame:CGRectMake(labelX, refY + 18, ctrlW, 21)];
+        boostLabel.text = @"SDR Brightness Boost (HDR mode)";
+        boostLabel.font = [UIFont boldSystemFontOfSize:17];
+        boostLabel.textColor = [UIColor colorWithRed:0.939 green:0.963 blue:1.0 alpha:1.0];
+        boostLabel.adjustsFontSizeToFitWidth = YES;
+        [self.scrollView addSubview:boostLabel];
+
+        _sdrBoostSelector = [[UISegmentedControl alloc]
+            initWithItems:@[@"Off", @"200 nits", @"400 nits", @"1000 nits"]];
+        _sdrBoostSelector.frame = CGRectMake(ctrlX, refY + 45, ctrlW, 28);
+        UIColor* tint = [UIColor colorWithRed:0.672 green:0.617 blue:0.999 alpha:1.0];
+        _sdrBoostSelector.tintColor = tint;
+        if (@available(iOS 13.0, *)) {
+            _sdrBoostSelector.selectedSegmentTintColor = tint;
+        }
+
+        // Map stored nit value → segment index
+        NSInteger stored = [[NSUserDefaults standardUserDefaults] integerForKey:@"sdrBrightnessBoost"];
+        NSInteger boostIndex = 0;
+        if      (stored == 200)  boostIndex = 1;
+        else if (stored == 400)  boostIndex = 2;
+        else if (stored == 1000) boostIndex = 3;
+        [_sdrBoostSelector setSelectedSegmentIndex:boostIndex];
+        [self.scrollView addSubview:_sdrBoostSelector];
+
+        UILabel* boostHint = [[UILabel alloc] initWithFrame:CGRectMake(labelX, refY + 79, ctrlW, 32)];
+        boostHint.text = @"Linearises SDR content and expands it into the display's HDR headroom. Requires iOS 16+ and a device with XDR/HDR display. Has no effect on real HDR streams.";
+        boostHint.font = [UIFont systemFontOfSize:11];
+        boostHint.textColor = [UIColor colorWithRed:0.6 green:0.6 blue:0.7 alpha:1.0];
+        boostHint.numberOfLines = 0;
+        [boostHint sizeToFit];
+        boostHint.frame = CGRectMake(labelX, refY + 79, ctrlW - 12, boostHint.frame.size.height);
+        [self.scrollView addSubview:boostHint];
+    }
 }
 
 - (void) touchModeChanged {
@@ -538,6 +585,13 @@ BOOL isCustomResolution(CGSize res) {
     BOOL absoluteTouchMode = [self.touchModeSelector selectedSegmentIndex] == 1;
     BOOL statsOverlay = [self.statsOverlaySelector selectedSegmentIndex] == 1;
     BOOL enableHdr = [self.hdrSelector selectedSegmentIndex] == 1;
+
+    // Save SDR brightness boost as a nit value via NSUserDefaults
+    static const NSInteger sdrBoostNitTable[] = { 0, 200, 400, 1000 };
+    NSInteger boostIdx = (_sdrBoostSelector != nil) ? _sdrBoostSelector.selectedSegmentIndex : 0;
+    if (boostIdx < 0 || boostIdx > 3) boostIdx = 0;
+    [[NSUserDefaults standardUserDefaults] setInteger:sdrBoostNitTable[boostIdx] forKey:@"sdrBrightnessBoost"];
+
     [dataMan saveSettingsWithBitrate:_bitrate
                            framerate:framerate
                               height:height
